@@ -1,0 +1,357 @@
+import streamlit as st
+import requests
+from bs4 import BeautifulSoup
+from concurrent.futures import ThreadPoolExecutor
+import pandas as pd
+import numpy as np
+import time
+import urllib.parse
+import re
+import math
+import random
+
+st.set_page_config(page_title="nomikai-hub", layout="wide")
+
+st.title("🍻 nomikai-hub")
+
+st.markdown(
+    """
+    ### 飲み会の『ちょうどいい駅』を自動で提案
+    nomikai-hub は、メンバーの最寄駅から **実際の乗車時間** をもとに、
+    みんなが集まりやすい中間駅を自動で見つけるサービスです。
+    """
+)
+
+HOTPEPPER_API_KEY = "e341cd10b36b67d8"
+
+if "member_count" not in st.session_state:
+    st.session_state.member_count = 2
+if "search_results" not in st.session_state:
+    st.session_state.search_results = None
+
+# --- サイドバー ---
+st.sidebar.header("🗺️ メンバーの最寄駅")
+st.sidebar.caption("2人以上、最大10人まで追加できます")
+
+MAX_MEMBERS = 10
+if st.sidebar.button("＋ メンバーを追加"):
+    if st.session_state.member_count < MAX_MEMBERS:
+        st.session_state.member_count += 1
+
+station_inputs = []
+for i in range(st.session_state.member_count):
+    station = st.sidebar.text_input(
+        f"{i + 1}人目の最寄駅",
+        value="",
+        key=f"station_{i}"
+    )
+    if station.strip():
+        station_inputs.append(station.strip())
+
+st.sidebar.header("🍔 お店のこだわり条件")
+genre = st.sidebar.text_input("ジャンル", "居酒屋", help="例：居酒屋 / 焼肉 / イタリアン / カフェ")
+
+search_radius_km = st.sidebar.slider(
+    "候補駅の探索範囲（km）",
+    min_value=1, max_value=20, value=10,
+    help="重心地点からどの範囲まで駅を探すか設定できます"
+)
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, http://whos.amung.us/ Gecko) Chrome/120.0.0.0 Safari/537.36"
+})
+
+# 一次審査（地理的フィルター）で残す候補駅の上限
+CANDIDATE_LIMIT = 40
+
+# --- ロジック関数 ---
+
+def clean_station_name(name):
+    if not name:
+        return ""
+    name = name.replace("駅", "").replace("市ケ谷", "市ヶ谷").replace("ケ", "ヶ")
+    return name.strip()
+
+def get_station_coords(station_name):
+    search_name = clean_station_name(station_name)
+    url = "https://express.heartrails.com/api/json?method=getStations"
+    try:
+        response = session.get(url, params={"name": search_name}, timeout=5)
+        if response.status_code == 200:
+            stations = response.json().get("response", {}).get("station", [])
+            if stations:
+                display_name = stations[0]["name"]
+                if not display_name.endswith("駅"):
+                    display_name += "駅"
+                return float(stations[0]["y"]), float(stations[0]["x"]), display_name
+    except:
+        pass
+    return None
+
+@st.cache_data(ttl=3600)
+def get_all_nearby_stations(lat, lng, radius_km):
+    url = "https://express.heartrails.com/api/json?method=getStations"
+    lat_diff = radius_km / 111
+    lng_diff = radius_km / (111 * math.cos(math.radians(lat)))
+    
+    stations_found = []
+    seen = set()
+    step_count = 8
+
+    try:
+        for lat_step in np.linspace(lat - lat_diff, lat + lat_diff, step_count):
+            for lng_step in np.linspace(lng - lng_diff, lng + lng_diff, step_count):
+                try:
+                    response = session.get(url, params={"y": lat_step, "x": lng_step}, timeout=5)
+                    if response.status_code != 200:
+                        continue
+                    stations = response.json().get("response", {}).get("station", [])
+                    for s in stations:
+                        name = s["name"]
+                        s_lat, s_lng = float(s["y"]), float(s["x"])
+                        distance = math.sqrt(((s_lat - lat) * 111) ** 2 + ((s_lng - lng) * 111 * math.cos(math.radians(lat))) ** 2)
+                        
+                        if distance <= radius_km and name not in seen:
+                            seen.add(name)
+                            stations_found.append({"name": name, "distance": distance, "lat": s_lat, "lng": s_lng})
+                except:
+                    continue
+        
+        return stations_found
+    except Exception as e:
+        print(f"Station Search Error: {e}")
+    return []
+
+@st.cache_data(ttl=1800)
+def scrape_travel_time(from_station, to_station):
+    if clean_station_name(from_station) == clean_station_name(to_station):
+        return 0
+
+    f_station = from_station if from_station.endswith("駅") else f"{from_station}駅"
+    t_station = to_station if to_station.endswith("駅") else f"{to_station}駅"
+
+    url = "https://transit.yahoo.co.jp/search/result"
+    params = {
+        "from": f_station,
+        "to": t_station,
+        "y": "2026", "m": "05", "d": "10", "hh": "18", "m2": "0", "type": "1"
+    }
+
+    for attempt in range(2):
+        try:
+            response = session.get(url, params=params, timeout=6)
+            if response.status_code != 200:
+                time.sleep(0.3)
+                continue
+
+            soup = BeautifulSoup(response.text, "html.parser")
+            extracted_times = []
+            
+            elements = soup.select(".routeSummary, .srt_time, .cas_time, [class*='time']")
+            for el in elements:
+                text = el.get_text(" ", strip=True)
+                match = re.search(r"(\d+)分", text)
+                if match:
+                    minute = int(match.group(1))
+                    if 0 <= minute <= 180:
+                        extracted_times.append(minute)
+
+            if extracted_times:
+                return min(extracted_times)
+        except:
+            pass
+        time.sleep(0.2)
+    return None
+
+def get_shop_count_and_list_by_coords(lat, lng, genre_name):
+    url = "http://webservice.recruit.co.jp/hotpepper/gourmet/v1/"
+    params = {
+        "key": HOTPEPPER_API_KEY,
+        "lat": lat,
+        "lng": lng,
+        "range": "3",  # 駅から半径1000m以内
+        "keyword": genre_name,
+        "format": "json",
+        "count": 5
+    }
+    try:
+        response = session.get(url, params=params, timeout=5)
+        if response.status_code == 200:
+            results = response.json().get("results", {})
+            return int(results.get("results_available", 0)), results.get("shop", [])
+    except:
+        pass
+    return 0, []
+
+# --- メインロジック処理 ---
+if st.sidebar.button("中間駅を検索する 🚀"):
+    input_stations = [s.strip() for s in station_inputs if s.strip()]
+    
+    if len(input_stations) < 2:
+        st.sidebar.error("有効な駅名を2つ以上入力してください。")
+    else:
+        with st.spinner("📍 メンバーの位置情報を解析中..."):
+            valid_coords = []
+            normalized_inputs = []
+            for s in input_stations:
+                res = get_station_coords(s)
+                if res:
+                    valid_coords.append((res[0], res[1]))
+                    normalized_inputs.append(res[2])
+                else:
+                    st.error(f"❌ 「{s}」という駅名が見つかりませんでした。")
+            
+        if len(valid_coords) == len(input_stations):
+            avg_lat = sum(c[0] for c in valid_coords) / len(valid_coords)
+            avg_lng = sum(c[1] for c in valid_coords) / len(valid_coords)
+            
+            # 1. 重心から広めに周辺駅をドロップ
+            with st.spinner(f"🚉 重心から半径 {search_radius_km}km 圏内の駅を広範囲に探索中..."):
+                all_stations = get_all_nearby_stations(avg_lat, avg_lng, search_radius_km)
+            
+            if not all_stations:
+                st.error("指定された範囲内に駅が見つかりませんでした。")
+            else:
+                # 【修正の肝①：地理的予選】
+                # まず、各候補駅が「メンバー全員の場所からどれくらい直線距離的に近いか」の概算スコアを出す
+                # これにより、ただお店が多いだけの無関係な遠い駅（赤羽や大崎など）をここで落とす
+                with st.spinner("📐 候補駅の地理的絞り込み中..."):
+                    for station in all_stations:
+                        dist_scores = []
+                        for orig_lat, orig_lng in valid_coords:
+                            # 各メンバーからの直線距離(km)を計算
+                            d = math.sqrt(((station["lat"] - orig_lat) * 111) ** 2 + ((station["lng"] - orig_lng) * 111 * math.cos(math.radians(orig_lat))) ** 2)
+                            dist_scores.append(d)
+                        
+                        # 地理的スコア = 平均距離 + (最大距離 * 1.5) -> 不公平を嫌う設計
+                        station["geo_score"] = np.mean(dist_scores) + (max(dist_scores) * 1.5)
+                
+                # 地理的に優秀な（みんなから近い）順に並び替え、上位N駅だけに絞る
+                all_stations = sorted(all_stations, key=lambda x: x["geo_score"])
+                detected_candidates = all_stations[:CANDIDATE_LIMIT]
+                
+                # 2. 地理的に厳選された駅に対してのみ、お店の数を調べる（無駄なAPI呼び出しも激減）
+                shop_bar = st.progress(0, text="🛒 厳選された駅周辺の飲食店数を調査中...")
+                final_candidates = []
+                
+                for idx, station in enumerate(detected_candidates):
+                    shop_bar.progress((idx + 1) / len(detected_candidates), text=f"🔍 {station['name']}駅の『{genre}』店舗数を調査中...")
+                    count, shops = get_shop_count_and_list_by_coords(station["lat"], station["lng"], genre)
+                    
+                    # 飲み会なので、お店が最低1件以上ある駅のみ本選（ルート検索）に進出
+                    if count > 0:
+                        station["shop_count"] = count
+                        station["shops"] = shops
+                        final_candidates.append(station)
+                
+                shop_bar.empty()
+                
+                if not final_candidates:
+                    st.error(f"地理的に近い駅の周辺に『{genre}』に該当するお店が見つかりませんでした。探索範囲を広げるか、ジャンル名を変えてみてください。")
+                else:
+                    st.info(f"🔥 地理的にも近く、お店が存在する {len(final_candidates)} 駅を本選に選出しました！全員の乗車時間を調べます。")
+                    
+                    # 3. 本選進出駅に対して、全員の所要時間をスクレイピング
+                    travel_times = {origin: {} for origin in normalized_inputs}
+                    tasks = [(orig, dest["name"]) for orig in normalized_inputs for dest in final_candidates]
+                    
+                    scrape_bar = st.progress(0, text="乗車時間データを収集中...")
+                    completed_count = 0
+                    
+                    with ThreadPoolExecutor(max_workers=5) as executor:
+                        futures = {executor.submit(scrape_travel_time, t[0], t[1]): t for t in tasks}
+                        for future in futures:
+                            orig, dest_name = futures[future]
+                            try:
+                                travel_times[orig][dest_name] = future.result()
+                            except:
+                                travel_times[orig][dest_name] = None
+                            
+                            completed_count += 1
+                            scrape_bar.progress(completed_count / len(tasks), text="🚃 精密な路線ルート情報を解析中...")
+                    
+                    scrape_bar.empty()
+                    
+                    # 4. 最終スコアリング（移動の公平性 × お店の多さのハイブリッド判定）
+                    scores = []
+                    for candidate in final_candidates:
+                        c_name = candidate["name"]
+                        times = []
+                        for i, orig in enumerate(normalized_inputs):
+                            t = travel_times[orig][c_name]
+                            if t is None:
+                                orig_lat, orig_lng = valid_coords[i]
+                                dist = math.sqrt(((candidate["lat"] - orig_lat) * 111) ** 2 + ((candidate["lng"] - orig_lng) * 111 * math.cos(math.radians(orig_lat))) ** 2)
+                                t = max(2, int(dist * 3.5) + 4)
+                            times.append(t)
+
+                        avg_time = np.mean(times)
+                        worst_time = max(times)
+                        max_diff = worst_time - min(times)
+                        
+                        # 【修正の肝②：総合評価ロジック】
+                        # 基本の公平性時間スコア（低いほど良い）
+                        time_score = avg_time + (worst_time * 2) + (max_diff * 0.5)
+                        
+                        # お店の多さによるボーナス減点（最大でスコアを15点引き下げる補正）
+                        # これにより「時間はほぼ同じだけど、圧倒的にお店が多い駅」が綺麗に1位に上がってくる
+                        shop_bonus = min(15, math.log1p(candidate["shop_count"]) * 3)
+                        final_score = time_score - shop_bonus
+
+                        display_station_name = c_name if c_name.endswith("駅") else f"{c_name}駅"
+
+                        scores.append({
+                            "station": display_station_name, "times": times, "avg_time": avg_time,
+                            "worst_time": worst_time, "max_diff": max_diff,
+                            "score": final_score, "shop_count": candidate["shop_count"], "shops": candidate["shops"]
+                        })
+                    
+                    if scores:
+                        # 総合スコアが優秀なベスト5を選出
+                        st.session_state.search_results = sorted(scores, key=lambda x: x["score"])[:5]
+                        st.session_state.normalized_inputs = normalized_inputs
+                    else:
+                        st.error("条件に合う中間駅の算出に失敗しました。")
+
+# --- 結果の描画 ---
+if st.session_state.search_results:
+    best_fair_stations = st.session_state.search_results
+    normalized_inputs = st.session_state.normalized_inputs
+    
+    st.success("🎉 お店の多さ × 移動の公平性を両立したベスト中間駅が決定しました！")
+    
+    tabs = st.tabs([f"⚖️ {r+1}位: {item['station']} (店: {item['shop_count']}件)" for r, item in enumerate(best_fair_stations)])
+    
+    for tab, item in zip(tabs, best_fair_stations):
+        with tab:
+            st.write("#### 🚃 各メンバーの所要時間")
+            cols = st.columns(len(normalized_inputs))
+            for col, orig, t in zip(cols, normalized_inputs, item["times"]):
+                col.metric(label=f"{orig} から", value=f"{t} 分")
+            
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("平均移動時間", f"{item['avg_time']:.1f}分")
+            m2.metric("最長移動時間", f"{item['worst_time']}分")
+            m3.metric("最大時間差", f"{item['max_diff']}分")
+            m4.metric(f"駅周辺の{genre}の総数", f"{item['shop_count']}件")
+            
+            st.write("---")
+            st.write(f"### 🍻 {item['station']} 周辺のおすすめ店舗")
+            
+            map_data = [{"lat": float(s["lat"]), "lon": float(s["lng"]), "name": s["name"]} for s in item["shops"] if "lat" in s]
+            if map_data:
+                st.map(pd.DataFrame(map_data), latitude="lat", longitude="lon", size=30)
+            
+            st.write("---")
+            for shop in item["shops"]:
+                col1, col2 = st.columns([1, 4])
+                with col1:
+                    if shop.get("logo_image"):
+                        st.image(shop["logo_image"], width=80)
+                with col2:
+                    st.subheader(shop["name"])
+                    st.write(f"🚶 アクセス: {shop.get('access', '情報なし')}")
+                    st.write(f"💰 予算: {shop.get('budget', {}).get('name', '情報なし')}")
+                    st.write(f"🔗 [ホットペッパーで詳細を見る]({shop.get('urls', {}).get('pc', '#')})")
+                st.divider()
