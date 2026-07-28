@@ -20,3 +20,32 @@
 
 ```bash
 pip install streamlit pandas numpy requests beautifulsoup4
+```
+
+### 2. アプリの起動
+
+```bash
+streamlit run app.py
+```
+
+実行後、ブラウザで `http://localhost:8501` が開き、アプリが起動します。
+
+---
+
+## 🌐 利用サービス・API
+
+- **[HeartRails Express API](http://express.heartrails.com/)**: 駅名の正規化、緯度経度の取得、周辺駅の抽出
+- **[ホットペッパーグルメWebサービス](https://webservice.recruit.co.jp/)**: 駅周辺の店舗数およびおすすめ店舗データの取得
+- **[Yahoo!乗換案内](https://transit.yahoo.co.jp/)**: メンバー最寄駅から候補駅までの実際の所要時間解析
+
+---
+
+## 🧮 スコアリングロジック
+
+中間駅の評価スコア（数値が小さいほど高評価）は以下の計算式で決定されます。
+
+$$\text{移動時間スコア} = \text{平均時間} + (\text{最長時間} \times 1.5) + (\text{最大時間差} \times 0.5)$$
+
+$$\text{最終スコア} = \text{移動時間スコア} - \min(12, \ln(1 + \text{店舗数}) \times 2.5)$$
+
+特定の人だけが遠くならないよう「最長時間」や「時間差」に重み付けをしつつ、お店の充実度も加味して最も集まりやすい中間駅を選出します。
